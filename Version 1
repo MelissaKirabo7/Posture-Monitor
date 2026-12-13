@@ -1,0 +1,94 @@
+//VERSION 1
+#include <Servo.h>
+
+// declaring
+const int TRIG_PIN = 12;  
+const int ECHO_PIN = 11;
+const int LDR_PIN = A1;
+const int RED_LED_PIN = 9;     // Posture warning
+const int YELLOW_LED_PIN = 4;  // Screen glare warning //NOW A BLUE LED
+const int BUZZER_PIN = 8;
+const int SERVO_PIN = 10;
+
+// HARDCODED POSTURE DISTANCE in cm
+const int TARGET_SLOUCH_DISTANCE = 50;
+
+Servo gaugeServo;
+
+unsigned long previousMillisPosture = 0;
+unsigned long previousMillisLDR = 0;
+const long postureInterval = 200; // Check posture every 200ms
+const long ldrInterval = 1000;     // Check light level every 1 sec
+
+unsigned long slouchStartTime = 0;
+bool isSlouching = false;
+
+void setup() {
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(RED_LED_PIN, OUTPUT);  
+  pinMode(YELLOW_LED_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+ 
+  gaugeServo.attach(SERVO_PIN);
+  gaugeServo.write(180); // Start needle at GOOD (Good Posture)
+ 
+  Serial.begin(9600);
+}
+
+void loop() {
+  unsigned long currentMillis = millis();
+
+  // POSTURE & SERVO GAUGE (Every 200ms) ---
+  if (currentMillis - previousMillisPosture >= postureInterval) {
+    previousMillisPosture = currentMillis;
+   
+    // Read Distance
+    long duration, distance;
+    digitalWrite(TRIG_PIN, LOW); delayMicroseconds(2);
+    digitalWrite(TRIG_PIN, HIGH); delayMicroseconds(10);
+    digitalWrite(TRIG_PIN, LOW);
+    duration = pulseIn(ECHO_PIN, HIGH);
+    distance = (duration / 2) / 29.1;
+    Serial.print("Distance: ");
+    Serial.print(distance);
+    Serial.println(" cm");
+
+    if (distance > 0 && distance < TARGET_SLOUCH_DISTANCE) {
+      // User is SLOUCHING
+      gaugeServo.write(0); // Move needle to BADD zone
+     
+      if (!isSlouching) {
+        slouchStartTime = currentMillis;
+        isSlouching = true;
+      }
+     
+      // If slouching continuously for > 3 seconds
+      if (currentMillis - slouchStartTime >= 3000) {
+        digitalWrite(RED_LED_PIN, HIGH); // Light up Red LED
+        tone(BUZZER_PIN, 800, 100);       // Warning beep
+      }
+    } else {
+      // User has GOOD posture
+      gaugeServo.write(180); // Move needle back to GREEN
+      isSlouching = false;
+      digitalWrite(RED_LED_PIN, LOW);
+      noTone(BUZZER_PIN);
+    }
+  }
+
+  // UNSURE IF I WILL ADD THIS BUT EYE SAFETY SCREEN MONITOR (Every 1000ms) ---
+  if (currentMillis - previousMillisLDR >= ldrInterval) {
+    previousMillisLDR = currentMillis;
+   
+    int screenBrightness = analogRead(LDR_PIN);
+   
+    // If screen is too bright compared to room light
+    if (screenBrightness > 700) {
+      digitalWrite(YELLOW_LED_PIN, HIGH); // Yellow warning LED
+    } else {
+      digitalWrite(YELLOW_LED_PIN, LOW);
+    }
+  }
+}
+
