@@ -1,0 +1,280 @@
+//Version 2
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <Servo.h>
+
+const int CALIB_BTN_PIN = 2; // Calibration Push Button
+const int MH_DO_PIN = 3;     // MH Sensor Series Digital Output
+const int MH_AO_PIN = A1;    // MH Sensor Series Analog Output
+
+const int TRIG_PIN = 12;
+const int ECHO_PIN = 11;
+const int LED_PIN = 9;       // Posture / General Alert LED
+const int GLARE_LED_PIN = 4; // Dedicated Glare Warning LED
+const int BUZZER_PIN = 8;
+const int SERVO_PIN = 10;
+
+const int SERVO_VCC = 6;  
+const int SERVO_GND = 5;
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+Servo gaugeServo;
+
+// Baseline distance in cm (calibrated by user)
+int healthyDistance = 0; 
+
+// Flexible Break Durations (in minutes)
+const unsigned long BREAK_OPTIONS[] = {5, 10, 15, 20}; // Available break lengths
+int currentBreakIndex = 0; // Starts at 5 minutes (index 0)
+unsigned long activeBreakDuration = BREAK_OPTIONS[currentBreakIndex] * 60000UL; 
+const unsigned long WORK_DURATION = BREAK_OPTIONS[currentBreakIndex] * 60000UL; // Maps to work session length
+
+// State Machine States
+enum SystemState { STATE_WORK, STATE_BREAK };
+SystemState currentState = STATE_WORK;
+
+// Timers
+unsigned long previousMillisSensors = 0;
+const long sensorInterval = 250; 
+unsigned long sessionTimerStart = 0;
+
+// Glare Flashing Timer
+unsigned long previousMillisGlare = 0;
+const long glareInterval = 250; 
+bool glareLedState = LOW;
+
+// Posture Buzzer Delay Timer
+unsigned long slouchStartMillis = 0;
+const unsigned long SLOUCH_BUZZER_DELAY = 3000; // 3 seconds delay before buzzer sounds
+bool buzzerActive = false;
+
+void setup() {
+  pinMode(CALIB_BTN_PIN, INPUT_PULLUP);
+  pinMode(MH_DO_PIN, INPUT);
+  
+  pinMode(SERVO_VCC, OUTPUT); digitalWrite(SERVO_VCC, HIGH);
+  pinMode(SERVO_GND, OUTPUT); digitalWrite(SERVO_GND, LOW);
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(GLARE_LED_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  gaugeServo.attach(SERVO_PIN);
+  gaugeServo.write(180); // Good posture position
+
+  lcd.init();
+  lcd.backlight();
+
+  calibrateUser();
+  sessionTimerStart = millis(); 
+  currentState = STATE_WORK;
+}
+
+void loop() {
+  unsigned long currentMillis = millis();
+
+  // --- MANUAL RE-CALIBRATION OR BREAK LENGTH TOGGLE ---
+  if (digitalRead(CALIB_BTN_PIN) == LOW) {
+    delay(200); // Debounce
+    currentBreakIndex = (currentBreakIndex + 1) % 4; 
+    unsigned long newDuration = BREAK_OPTIONS[currentBreakIndex] * 60000UL;
+    
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Break Set To:");
+    lcd.setCursor(0, 1);
+    lcd.print(BREAK_OPTIONS[currentBreakIndex]);
+    lcd.print(" Minutes");
+    delay(1500);
+    
+    // Reset back to work state with the new duration
+    currentState = STATE_WORK;
+    sessionTimerStart = millis(); 
+  }
+
+  // --- REGULAR SENSOR TASK (Every 250ms) ---
+  if (currentMillis - previousMillisSensors >= sensorInterval) {
+    previousMillisSensors = currentMillis;
+
+    int lightAnalog = analogRead(MH_AO_PIN);
+    bool mhDigitalTrigger = digitalRead(MH_DO_PIN);
+    bool isTooBright = (mhDigitalTrigger == LOW || lightAnalog < 70);
+
+    // --- GLARE LED CONTROL (Active in both states) ---
+    if (isTooBright) {
+      if (currentMillis - previousMillisGlare >= glareInterval) {
+        previousMillisGlare = currentMillis;
+        glareLedState = !glareLedState;
+        digitalWrite(GLARE_LED_PIN, glareLedState);
+      }
+    } else {
+      digitalWrite(GLARE_LED_PIN, LOW); 
+      glareLedState = LOW;
+    }
+
+    unsigned long elapsedTime = currentMillis - sessionTimerStart;
+
+    // --- STATE MACHINE: WORK VS BREAK ---
+    if (currentState == STATE_WORK) {
+      
+      // Ensure servo is attached and managing posture during work
+      if (!gaugeServo.attached()) {
+        gaugeServo.attach(SERVO_PIN);
+      }
+
+      int currentDistance = getDistance();
+      int slouchLimit = healthyDistance + 8; // Slouch threshold (cm)
+
+      // 1. POSTURE CHECK (Line 0)
+      if (currentDistance > slouchLimit) {
+        gaugeServo.write(0); 
+        digitalWrite(LED_PIN, HIGH);
+        
+        lcd.setCursor(0, 0);
+        lcd.print("Posture: SLOUCH! ");
+
+        if (slouchStartMillis == 0) {
+          slouchStartMillis = currentMillis;
+        }
+
+        // Only sound buzzer after 3 seconds of continuous slouching
+        if (currentMillis - slouchStartMillis >= SLOUCH_BUZZER_DELAY) {
+          tone(BUZZER_PIN, 1000, 100);
+          buzzerActive = true;
+        }
+      } else {
+        gaugeServo.write(180); 
+        digitalWrite(LED_PIN, LOW);
+        noTone(BUZZER_PIN);
+        
+        slouchStartMillis = 0;
+        buzzerActive = false;
+
+        lcd.setCursor(0, 0);
+        lcd.print("Posture: GOOD   ");
+      }
+
+      // 2. WORK TIMER CHECK (Line 1)
+      unsigned long workDuration = BREAK_OPTIONS[currentBreakIndex] * 60000UL;
+      
+      if (isTooBright) {
+        lcd.setCursor(0, 1);
+        lcd.print("Glare: TooBright ");
+      } 
+      else if (elapsedTime < workDuration) {
+        unsigned long remainingTime = (workDuration - elapsedTime) / 1000;
+        int minutes = remainingTime / 60;
+        int seconds = remainingTime % 60;
+
+        lcd.setCursor(0, 1);
+        lcd.print("Break in: ");
+        if (minutes < 10) lcd.print("0");
+        lcd.print(minutes);
+        lcd.print(":");
+        if (seconds < 10) lcd.print("0");
+        lcd.print(seconds);
+        lcd.print(" ");
+      } 
+      else {
+        // Work time finished, switch to Break state
+        currentState = STATE_BREAK;
+        sessionTimerStart = currentMillis; // Reset timer for break duration
+      }
+
+    } 
+    else if (currentState == STATE_BREAK) {
+      
+      // DISENGAGE POSTURE MONITORING & SERVO
+      if (gaugeServo.attached()) {
+        gaugeServo.detach(); // Disengage servo motor during break
+      }
+      digitalWrite(LED_PIN, LOW);
+      noTone(BUZZER_PIN);
+      slouchStartMillis = 0;
+
+      lcd.setCursor(0, 0);
+      lcd.print("BREAK TIME!     ");
+
+      // Break duration is fixed to 5 minutes rest (or matches chosen option)
+      unsigned long breakDuration = 5UL * 60000UL; // 5 minute break duration
+
+      if (isTooBright) {
+        lcd.setCursor(0, 1);
+        lcd.print("Glare: TooBright ");
+      } 
+      else if (elapsedTime < breakDuration) {
+        unsigned long remainingTime = (breakDuration - elapsedTime) / 1000;
+        int minutes = remainingTime / 60;
+        int seconds = remainingTime % 60;
+
+        lcd.setCursor(0, 1);
+        lcd.print("Back to work: ");
+        if (minutes < 10) lcd.print("0");
+        lcd.print(minutes);
+        lcd.print(":");
+        if (seconds < 10) lcd.print("0");
+        lcd.print(seconds);
+        lcd.print(" ");
+      } 
+      else {
+        // Break finished, switch back to Work state and restart cycle
+        currentState = STATE_WORK;
+        sessionTimerStart = currentMillis; 
+      }
+    }
+  }
+}
+
+void calibrateUser() {
+  bool validCalibration = false;
+
+  while (!validCalibration) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Measuring...");
+    lcd.setCursor(0, 1);
+    lcd.print("Sit Straight!");
+    delay(2000); 
+
+    long totalDistance = 0;
+    for (int i = 0; i < 5; i++) {
+      totalDistance += getDistance();
+      delay(150);
+    }
+    int averageDist = totalDistance / 5;
+
+    if (averageDist >= 50 && averageDist <= 76) {
+      healthyDistance = averageDist;
+      validCalibration = true;
+      
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Posture Saved!");
+      lcd.setCursor(0, 1);
+      lcd.print("Target: ");
+      lcd.print(healthyDistance);
+      lcd.print(" cm");
+      delay(1500);
+    } else {
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Out of Range!");
+      lcd.setCursor(0, 1);
+      lcd.print("Must be 20-30in");
+      delay(2000);
+    }
+  }
+  lcd.clear();
+}
+
+int getDistance() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  long duration = pulseIn(ECHO_PIN, HIGH);
+  return (duration / 2) / 29.1;
+}
